@@ -786,35 +786,61 @@ export interface DeleteMessageTemplateArgs {
   wabaId: string
   accessToken: string
   name: string
-  /**
-   * Without `hsm_id`, Meta deletes EVERY language variant of the
-   * template with this `name`. Pass the row's `meta_template_id`
-   * to scope to a single variant.
-   */
   metaTemplateId?: string
 }
 
 /**
- * Delete a message template on Meta. Pass `metaTemplateId` to scope
- * to a single language variant — otherwise Meta nukes every variant
- * sharing the same `name`.
+ * Delete a WhatsApp message template from Meta.
+ *
+ * Meta's WABA message_templates delete endpoint accepts the
+ * template name. Deleting by name may remove all language
+ * variants that use the same template name.
  */
 export async function deleteMessageTemplate(
   args: DeleteMessageTemplateArgs
 ): Promise<void> {
-  const { wabaId, accessToken, name, metaTemplateId } = args
-  const params = new URLSearchParams({ name })
-  if (metaTemplateId) params.set('hsm_id', metaTemplateId)
-  const url = `${META_API_BASE}/${wabaId}/message_templates?${params.toString()}`
+  const { wabaId, accessToken, name } = args
+
+  if (!wabaId) {
+    throw new Error('WABA ID is required to delete a template.')
+  }
+
+  if (!accessToken) {
+    throw new Error('WhatsApp access token is required to delete a template.')
+  }
+
+  if (!name) {
+    throw new Error('Template name is required to delete a template.')
+  }
+
+  // Delete using template NAME only.
+  // Do not send hsm_id here because Meta can reject the
+  // name + hsm_id combination with "Invalid parameter".
+  const params = new URLSearchParams({
+    name: name.trim(),
+  })
+
+  const url =
+    `${META_API_BASE}/${wabaId}/message_templates?${params.toString()}`
+
   const response = await fetch(url, {
     method: 'DELETE',
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
   })
-  // Treat a 404 as a no-op — the template is already gone on Meta's
-  // side, and we still want the local row removed.
-  if (response.status === 404) return
+
+  // Template is already gone from Meta.
+  // Treat this as successful so the local DB row can also be removed.
+  if (response.status === 404) {
+    return
+  }
+
   if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
+    await throwMetaError(
+      response,
+      `Meta template delete failed: ${response.status}`,
+    )
   }
 }
 
