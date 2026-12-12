@@ -250,42 +250,74 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params
+
+    // Validate template UUID
     if (!UUID_RE.test(id)) {
       return NextResponse.json(
         { error: t('templates.invalidId') },
         { status: 400 },
       )
     }
-    // Deleting removes the template on Meta first; same reasoning as
-    // the PATCH handler above.
+
+    // Only admin can delete templates
     const { supabase, accountId, userId } = await requireRole('admin')
 
-    const limit = checkRateLimit(`whatsapp-admin:${userId}`, RATE_LIMITS.whatsappAdmin)
-    if (!limit.success) return rateLimitResponse(limit)
+    // Rate limit protection
+    const limit = checkRateLimit(
+      `whatsapp-admin:${userId}`,
+      RATE_LIMITS.whatsappAdmin,
+    )
 
+    if (!limit.success) {
+      return rateLimitResponse(limit)
+    }
+
+    // Find template in local database
     const { data: existing, error: lookupErr } = await supabase
       .from('message_templates')
       .select('id, name, meta_template_id')
       .eq('id', id)
       .eq('account_id', accountId)
       .maybeSingle()
+
     if (lookupErr || !existing) {
-      return NextResponse.json({ error: t('templates.notFound') }, { status: 404 })
+      return NextResponse.json(
+        { error: t('templates.notFound') },
+        { status: 404 },
+      )
     }
 
+    // Delete from Meta first if template exists on Meta
     if (existing.meta_template_id && !isDryRun()) {
       const { data: config, error: configError } = await supabase
         .from('whatsapp_config')
         .select('*')
         .eq('account_id', accountId)
         .single()
+
       if (configError || !config || !config.waba_id) {
         return NextResponse.json(
           { error: t('templates.notConfiguredDelete') },
           { status: 400 },
         )
       }
-      const accessToken = decrypt(config.access_token)
+
+      let accessToken: string
+
+      try {
+        accessToken = decrypt(config.access_token)
+      } catch (error) {
+        console.error('[template-delete] Access token decrypt failed:', error)
+
+        return NextResponse.json(
+          {
+            error:
+              'Unable to decrypt WhatsApp access token. Please reconnect WhatsApp.',
+          },
+          { status: 500 },
+        )
+      }
+
       try {
         await deleteMessageTemplate({
           wabaId: config.waba_id,
@@ -294,35 +326,82 @@ export async function DELETE(
           metaTemplateId: existing.meta_template_id,
         })
       } catch (e) {
-        const message = e instanceof Error ? e.message : t('templates.metaDeleteFailed')
-        return NextResponse.json({ error: message }, { status: 502 })
+        const message =
+          e instanceof Error
+            ? e.message
+            : t('templates.metaDeleteFailed')
+
+        // Show the real Meta error in Dokploy logs
+        console.error('[template-delete] Meta delete failed:', {
+          templateId: id,
+          templateName: existing.name,
+          metaTemplateId: existing.meta_template_id,
+          message,
+        })
+
+        // Meta rejected the request.
+        // Don't incorrectly report this as a gateway/server 502.
+        return NextResponse.json(
+          {
+            error: message,
+            source: 'meta',
+            template: existing.name,
+          },
+          { status: 400 },
+        )
       }
     }
 
+    // Meta deletion succeeded (or local-only template).
+    // Now remove template from Supabase.
     const { error: delErr } = await supabase
       .from('message_templates')
       .delete()
       .eq('id', id)
       .eq('account_id', accountId)
+
     if (delErr) {
+      console.error('[template-delete] Local database delete failed:', {
+        templateId: id,
+        templateName: existing.name,
+        error: delErr.message,
+      })
+
       return NextResponse.json(
         {
-          error: t('templates.deletedLocalFailed', { message: delErr.message }),
+          error: t('templates.deletedLocalFailed', {
+            message: delErr.message,
+          }),
         },
         { status: 500 },
       )
     }
 
-    return NextResponse.json({ success: true, dry_run: isDryRun() })
+    console.log('[template-delete] Template deleted successfully:', {
+      templateId: id,
+      templateName: existing.name,
+    })
+
+    return NextResponse.json({
+      success: true,
+      dry_run: isDryRun(),
+    })
   } catch (error) {
-    if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
+    if (
+      error instanceof UnauthorizedError ||
+      error instanceof ForbiddenError
+    ) {
       return toErrorResponse(error)
     }
-    console.error('Error deleting template:', error)
+
+    console.error('[template-delete] Unexpected error:', error)
+
     return NextResponse.json(
       {
         error:
-          error instanceof Error ? error.message : t('templates.deleteFailed'),
+          error instanceof Error
+            ? error.message
+            : t('templates.deleteFailed'),
       },
       { status: 500 },
     )
